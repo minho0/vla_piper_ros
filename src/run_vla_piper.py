@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import sys
+import os, sys, select, termios, tty
 import time
 from pathlib import Path
 from typing import List, Union
@@ -20,11 +20,14 @@ from shape_msgs.msg import SolidPrimitive
 from moveit_msgs.action import MoveGroup
 from moveit_msgs.msg import (
     MotionPlanRequest, Constraints, PositionConstraint,
-    OrientationConstraint, PlanningOptions
+    OrientationConstraint, PlanningOptions, JointConstraint
 )
+import tf_transformations
+
 
 import tf2_ros
 from tf2_ros import TransformException
+import threading
 
 # --- OpenVLA utils ---
 from experiments.robot.openvla_utils import get_processor
@@ -51,6 +54,19 @@ class PiperVLANode(Node):
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
 
+        self.instruction = "pick up the banana"
+
+        # 시작하자마자 한 번만 입력 받기
+        try:
+            print("\n [INFO] 💻💻 Please type the Instruction:  ", end="", flush=True)
+            line = sys.stdin.readline()  # input() 써도 됨
+            if line and line.strip():
+                self.instruction = line.strip()
+                print(f"[OK] instruction -> {self.instruction}")
+            else:
+                print(f"[SKIP] empty, keep default -> {self.instruction}")
+        except Exception as e:
+            print(f"[WARN] instruction prompt failed: {e}; keep default -> {self.instruction}")
 
         # === OpenVLA 모델 ===
         self.cfg = SimpleNamespace(
@@ -59,7 +75,7 @@ class PiperVLANode(Node):
 
             # 아래 필드가 없으면 openvla_utils/robot_utils에서 AttributeError 발생
             load_in_8bit=False,
-            load_in_4bit=True,
+            load_in_4bit=False,
             center_crop=False,         # Bridge 평가에선 False
             unnorm_key="bridge_orig",  # 액션 unnormalize 키
             attn_impl="sdpa",         # flash-attn 충돌 회피; 속도 괜찮으면 "sdpa"도 가능
@@ -77,7 +93,7 @@ class PiperVLANode(Node):
 
         # === 카메라 subscribe ===
         self.bridge = CvBridge()
-        self.create_subscription(Image, "/piper/camera/image_raw", self._on_image, 10)
+        self.create_subscription(Image, "/robot1/D455_1/color/image_raw", self._on_image, 10)
 
         # 상태
         self.latest_image = None
@@ -87,6 +103,7 @@ class PiperVLANode(Node):
         # 루프 타이머 (5Hz)
         self.timer = self.create_timer(0.2, self._tick)
 
+
     def _on_image(self, msg: Image):
         self.latest_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
 
@@ -94,9 +111,11 @@ class PiperVLANode(Node):
         if self.latest_image is None:
             self.get_logger().info("Waiting camera image...")
             return
+
         if not self.client.wait_for_server(timeout_sec=0.0):
             self.get_logger().warn("/move_action not ready")
             return
+
         if self.goal_in_flight:
             return  # 실행중이면 큐 적재 안함
 
@@ -106,18 +125,23 @@ class PiperVLANode(Node):
         else:
             dsize = tuple(self.resize_size)
         obs = {"full_image": cv2.resize(self.latest_image, dsize)}
-        task_label = "pick up the fruit "  # TODO: 외부에서 받아올 수도 있음
-        # action = get_action(
-        #     type("cfg", (), {"unnorm_key": "bridge_orig", "model_family": "openvla"}),
-        #     self.model, obs, task_label, processor=self.processor
-        # )
-        action = get_action(
-            self.cfg,
-            self.model, obs, task_label, processor=self.processor
-        )
+        task_label = self.instruction
 
+        t0 = time.time()
+        action = get_action(self.cfg, self.model, obs, task_label, processor=self.processor)
+        t1 = time.time()
+        inference_time = (t1 - t0) * 1000.0 
+
+        # 액션 벡터 파싱
         dx, dy, dz = float(action[0]), float(action[1]), float(action[2])
-        self.get_logger().info(f"Predicted action: dx={dx:.3f}, dy={dy:.3f}, dz={dz:.3f}")
+        dqx, dqy, dqz= float(action[3]), float(action[4]), float(action[5])
+        gripper_cmd = float(action[6])  # 0=open, 1=close
+
+        self.get_logger().info(
+            f"Predicted action: dx={dx:.3f}, dy={dy:.3f}, dz={dz:.3f}, "
+            f"rpy=({dqx:.3f},{dqy:.3f},{dqz:.3f}), gripper={gripper_cmd:.2f}\n"
+            f"inference={inference_time:.1f} ms"
+        )
 
         # === 2) 현재 EE pose ===
         try:
@@ -135,24 +159,6 @@ class PiperVLANode(Node):
             curr = self.last_target_pose
 
 
-        # dummy transform
-        # try:
-        #     tf = self.tf_buffer.lookup_transform(self.base_frame, self.ee_link, Time())
-        #     curr = PoseStamped()
-        #     curr.header.frame_id = self.base_frame
-        #     curr.pose.position.x = tf.transform.translation.x
-        #     curr.pose.position.y = tf.transform.translation.y
-        #     curr.pose.position.z = tf.transform.translation.z
-        #     curr.pose.orientation = tf.transform.rotation
-        # except TransformException as e:
-        #     self.get_logger().warn(f"TF failed, using identity fallback: {e}")
-        #     curr = PoseStamped()
-        #     curr.header.frame_id = self.base_frame
-        #     curr.pose.position.x = 0.0
-        #     curr.pose.position.y = 0.0
-        #     curr.pose.position.z = 0.0
-        #     curr.pose.orientation.w = 1.0  # 단위 quaternion
-
         # === 3) 목표 pose 적용 ===
         target = PoseStamped()
         target.header.frame_id = self.base_frame
@@ -160,6 +166,23 @@ class PiperVLANode(Node):
         target.pose.position.x += dx
         target.pose.position.y += dy
         target.pose.position.z += dz
+
+        q_curr = [
+            curr.pose.orientation.x,
+            curr.pose.orientation.y,
+            curr.pose.orientation.z,
+            curr.pose.orientation.w,
+        ]
+
+        q_delta = tf_transformations.quaternion_from_euler(dqx, dqy, dqz)  
+        q_new = tf_transformations.quaternion_multiply(q_delta, q_curr)
+
+
+        target.pose.orientation.x = q_new[0]
+        target.pose.orientation.y = q_new[1]
+        target.pose.orientation.z = q_new[2]
+        target.pose.orientation.w = q_new[3]
+
 
         # === 4) Constraints 작성 ===
         prim = SolidPrimitive()
@@ -184,11 +207,21 @@ class PiperVLANode(Node):
 
         req = MotionPlanRequest()
         req.group_name = self.group_name
-        req.num_planning_attempts = 1
-        req.allowed_planning_time = 2.0
+
         goal = Constraints()
         goal.position_constraints.append(pc)
         goal.orientation_constraints.append(oc)
+
+        # === Gripper constraint 추가 ===
+        jc = JointConstraint()
+        jc.joint_name = "joint7"
+        jc.position = 0.035 if gripper_cmd < 0.5 else 0.0
+        jc.tolerance_above = 0.001
+        jc.tolerance_below = 0.001
+        jc.weight = 1.0
+
+        # goal.joint_constraints.append(jc)
+
         req.goal_constraints.append(goal)
 
         opts = PlanningOptions()
@@ -203,6 +236,7 @@ class PiperVLANode(Node):
         self.last_target_pose = target
         self.client.send_goal_async(goal_msg).add_done_callback(self._on_goal_sent)
 
+
     def _on_goal_sent(self, fut):
         handle = fut.result()
         if not handle or not handle.accepted:
@@ -213,13 +247,24 @@ class PiperVLANode(Node):
 
     def _on_result(self, fut):
         result = fut.result().result
-        code = result.error_code.val
-        if code == 1:
-            self.get_logger().info("✅ MoveIt SUCCESS")
-        else:
-            self.get_logger().error(f"❌ MoveIt FAILED: code={code}")
-        self.goal_in_flight = False
 
+        ERROR_MAP = {
+            1: "SUCCESS",
+            -1: "FAILURE",
+            -2: "PLANNING_FAILED",
+            -4: "INVALID_MOTION_PLAN",
+            -5: "UNABLE_TO_AQUIRE_SENSOR_DATA",
+        }
+
+        code = result.error_code.val
+        msg = ERROR_MAP.get(code, "UNKNOWN")
+
+        if code == 1:
+            self.get_logger().info(f"✅ MoveIt result: {msg} ({code})")
+        else:
+            self.get_logger().error(f"❌ MoveIt result: {msg} ({code})")
+
+        self.goal_in_flight = False
 
 def main():
     rclpy.init()
