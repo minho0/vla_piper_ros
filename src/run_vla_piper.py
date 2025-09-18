@@ -3,6 +3,7 @@ import sys
 import time
 from pathlib import Path
 from typing import List, Union
+from types import SimpleNamespace
 
 import rclpy
 from rclpy.node import Node
@@ -50,12 +51,29 @@ class PiperVLANode(Node):
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
 
+
         # === OpenVLA 모델 ===
-        self.model = get_model(
-            type("cfg", (), {"model_family": model_family, "pretrained_checkpoint": pretrained_checkpoint})
+        self.cfg = SimpleNamespace(
+            model_family=model_family,
+            pretrained_checkpoint=pretrained_checkpoint,
+
+            # 아래 필드가 없으면 openvla_utils/robot_utils에서 AttributeError 발생
+            load_in_8bit=False,
+            load_in_4bit=True,
+            center_crop=False,         # Bridge 평가에선 False
+            unnorm_key="bridge_orig",  # 액션 unnormalize 키
+            attn_impl="sdpa",         # flash-attn 충돌 회피; 속도 괜찮으면 "sdpa"도 가능
         )
-        self.processor = get_processor(type("cfg", (), {"model_family": model_family}))
-        self.resize_size = get_image_resize_size(type("cfg", (), {"model_family": model_family}))
+
+        # self.model = get_model(
+        #     type("cfg", (), {"model_family": model_family, "pretrained_checkpoint": pretrained_checkpoint})
+        # )
+        # self.processor = get_processor(type("cfg", (), {"model_family": model_family}))
+        # self.resize_size = get_image_resize_size(type("cfg", (), {"model_family": model_family}))
+
+        self.model = get_model(self.cfg)
+        self.processor = get_processor(self.cfg)
+        self.resize_size = get_image_resize_size(self.cfg)
 
         # === 카메라 subscribe ===
         self.bridge = CvBridge()
@@ -83,12 +101,21 @@ class PiperVLANode(Node):
             return  # 실행중이면 큐 적재 안함
 
         # === 1) OpenVLA 액션 추론 ===
-        obs = {"full_image": cv2.resize(self.latest_image, self.resize_size)}
-        task_label = "move forward"  # TODO: 외부에서 받아올 수도 있음
+        if isinstance(self.resize_size, int):
+            dsize = (self.resize_size, self.resize_size)
+        else:
+            dsize = tuple(self.resize_size)
+        obs = {"full_image": cv2.resize(self.latest_image, dsize)}
+        task_label = "pick up the fruit "  # TODO: 외부에서 받아올 수도 있음
+        # action = get_action(
+        #     type("cfg", (), {"unnorm_key": "bridge_orig", "model_family": "openvla"}),
+        #     self.model, obs, task_label, processor=self.processor
+        # )
         action = get_action(
-            type("cfg", (), {"unnorm_key": "bridge_orig", "model_family": "openvla"}),
+            self.cfg,
             self.model, obs, task_label, processor=self.processor
         )
+
         dx, dy, dz = float(action[0]), float(action[1]), float(action[2])
         self.get_logger().info(f"Predicted action: dx={dx:.3f}, dy={dy:.3f}, dz={dz:.3f}")
 
@@ -106,6 +133,25 @@ class PiperVLANode(Node):
                 self.get_logger().warn(f"TF failed and no fallback: {e}")
                 return
             curr = self.last_target_pose
+
+
+        # dummy transform
+        # try:
+        #     tf = self.tf_buffer.lookup_transform(self.base_frame, self.ee_link, Time())
+        #     curr = PoseStamped()
+        #     curr.header.frame_id = self.base_frame
+        #     curr.pose.position.x = tf.transform.translation.x
+        #     curr.pose.position.y = tf.transform.translation.y
+        #     curr.pose.position.z = tf.transform.translation.z
+        #     curr.pose.orientation = tf.transform.rotation
+        # except TransformException as e:
+        #     self.get_logger().warn(f"TF failed, using identity fallback: {e}")
+        #     curr = PoseStamped()
+        #     curr.header.frame_id = self.base_frame
+        #     curr.pose.position.x = 0.0
+        #     curr.pose.position.y = 0.0
+        #     curr.pose.position.z = 0.0
+        #     curr.pose.orientation.w = 1.0  # 단위 quaternion
 
         # === 3) 목표 pose 적용 ===
         target = PoseStamped()
